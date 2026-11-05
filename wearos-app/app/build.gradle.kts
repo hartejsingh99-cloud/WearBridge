@@ -12,7 +12,9 @@ android {
     defaultConfig {
         applicationId = "com.wearos.ancsbridge"
         minSdk = 33 // Wear OS 4
-        targetSdk = 35
+        // 34, not 35: wear-compose-foundation 1.4.1 reads Settings.Global reduce_motion,
+        // which throws SecurityException for apps targeting 35 (seen on OnePlus Watch 2)
+        targetSdk = 34
         versionCode = 1
         versionName = "1.0"
     }

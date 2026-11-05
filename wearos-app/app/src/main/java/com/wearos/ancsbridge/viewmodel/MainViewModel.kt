@@ -11,19 +11,31 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wearos.ancsbridge.ancs.AncsService
+import com.wearos.ancsbridge.ble.AncsAdvertiser
+import com.wearos.ancsbridge.ble.BleConnectionManager
 import com.wearos.ancsbridge.ble.BleScanner
 import com.wearos.ancsbridge.model.ConnectionState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("MissingPermission")
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
+    private companion object {
+        // Long enough to walk through iPhone Settings → Bluetooth
+        const val PAIRING_WINDOW_MS = 120_000L
+    }
+
     private val scanner = BleScanner(application)
+    private val advertiser = AncsAdvertiser(application)
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
@@ -41,36 +53,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val discoveredAppleDevices = mutableMapOf<String, ScanResult>()
 
     /**
-     * Scan for Apple devices for 5 seconds, then connect to the strongest signal.
-     * No device list is rendered — the scan runs silently with status updates.
+     * Two ways to find the iPhone, raced for [PAIRING_WINDOW_MS]:
+     * - the iOS companion app, by its service UUID;
+     * - no companion app: the watch advertises as an ANCS accessory, the user taps it in
+     *   iPhone Settings → Bluetooth, and the iPhone connects to the watch.
+     * Either way AncsService then attaches as GATT client, bonds and subscribes to ANCS.
      */
     fun scanAndConnect() {
         if (_isScanning.value) return
         _isScanning.value = true
-        _scanStatus.value = "Looking for WearBridge app..."
-        discoveredAppleDevices.clear()
+        _scanStatus.value = "On iPhone: Settings →\nBluetooth → tap\n\"${advertiser.advertisedName}\""
 
         scanJob = viewModelScope.launch {
-            // Phase 1: Scan for companion app (10 seconds)
-            var found = false
-            launch {
-                delay(10_000)
-                if (_isScanning.value && !found) {
-                    _scanStatus.value = "WearBridge app not found.\nOpen it on your iPhone."
-                    stopScan()
-                }
-            }
-
             try {
-                scanner.scanForCompanion().collect { result ->
-                    found = true
-                    val name = result.device.name ?: result.device.address
-                    Log.i("MainViewModel", "Found companion: $name rssi=${result.rssi}")
-                    _scanStatus.value = "Found iPhone! Connecting..."
-                    stopScan()
-                    connectToDevice(result.device.address)
-                    return@collect
+                val device = withTimeoutOrNull(PAIRING_WINDOW_MS) {
+                    merge(
+                        scanner.scanForCompanion().map { it.device },
+                        advertiser.advertise()
+                    ).first()
                 }
+                if (device == null) {
+                    stopScan()
+                    _scanStatus.value = "iPhone not found.\nTap Start Scanning\nto try again."
+                    return@launch
+                }
+                Log.i("MainViewModel", "iPhone found: ${device.address}")
+                _scanStatus.value = "iPhone connected!\nAccept the pairing\nrequest on it."
+                connectToDevice(device.address)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _scanStatus.value = "Scan error: ${e.message}"
                 _isScanning.value = false
@@ -151,6 +162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hasBondedIPhone(): Boolean {
         val context = getApplication<Application>()
+        if (BleConnectionManager.savedIPhone(context) != null) return true
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = manager.adapter ?: return false
         return adapter.bondedDevices.any { device ->
@@ -186,5 +198,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         stopScan()
+        advertiser.close()
     }
 }

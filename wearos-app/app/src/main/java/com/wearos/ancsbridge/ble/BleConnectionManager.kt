@@ -37,6 +37,19 @@ class BleConnectionManager(private val context: Context) {
         private const val INITIAL_RECONNECT_DELAY_MS = 3_000L
         private const val TARGET_MTU = 512
         private const val MAX_SERVICE_DISCOVERY_RETRIES = 2
+        private const val PREFS_NAME = "wearbridge"
+        private const val KEY_PAIRED_IPHONE = "paired_iphone_address"
+
+        /**
+         * The bonded device that last gave us an ANCS session. iPhones paired through
+         * Settings → Bluetooth often bond without a name, so name matching alone misses them.
+         */
+        fun savedIPhone(context: Context): BluetoothDevice? {
+            val address = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_PAIRED_IPHONE, null) ?: return null
+            val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+            return adapter?.bondedDevices?.firstOrNull { it.address == address }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -100,9 +113,9 @@ class BleConnectionManager(private val context: Context) {
             gatt.close()
             this.gatt = null
 
-            if (autoReconnect && targetDevice != null) {
-                scheduleReconnect()
-            }
+            // iPhones reconnect to us when we advertise (AncsService does that whenever
+            // we're not connected); a watch-initiated autoConnect only blocks them
+
         },
         onServicesDiscoveredCallback = { gatt, status ->
             if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -189,6 +202,10 @@ class BleConnectionManager(private val context: Context) {
                 }
                 AncsConstants.NOTIFICATION_SOURCE_UUID -> {
                     Log.i(TAG, "Subscribed to Notification Source — ANCS session active!")
+                    gatt?.device?.address?.let { address ->
+                        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit().putString(KEY_PAIRED_IPHONE, address).apply()
+                    }
                     // Show initial name (may be truncated BLE name)
                     val deviceName = resolveDeviceName()
                     _connectionState.value = ConnectionState.Connected(deviceName)
@@ -439,6 +456,7 @@ class BleConnectionManager(private val context: Context) {
      * Get the bonded iPhone device if one exists.
      */
     fun getBondedIPhone(): BluetoothDevice? {
+        savedIPhone(context)?.let { return it }
         val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val adapter = bluetoothManager.adapter ?: return null
         return adapter.bondedDevices?.firstOrNull { device ->
@@ -496,6 +514,15 @@ class BleConnectionManager(private val context: Context) {
         dataSourceChar = null
         descriptorWriteQueue.clear()
         isWritingDescriptor = false
+    }
+
+    /** The stack is gone: our BluetoothGatt is dead and no disconnect callback will come. */
+    fun onBluetoothOff() {
+        reconnectJob?.cancel()
+        gatt?.close()
+        gatt = null
+        clearCharacteristics()
+        _connectionState.value = ConnectionState.Disconnected("Bluetooth restarted")
     }
 
     fun destroy() {
